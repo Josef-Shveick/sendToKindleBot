@@ -2,8 +2,7 @@
 
 Documents (.epub and .txt) and generated HTML articles from the exact Telegram
 username `Josef_Shveick` are sent to Dropbox. All other usernames retain the
-existing Kindle email delivery. Dropbox errors are reported to the user and do
-not fall back to email.
+existing Kindle email delivery.
 
 Configure these environment variables in local `secrets.env`, or in the
 `Variables` object of the deployment's `LAMBDA_SECRETS_JSON` GitHub secret
@@ -30,23 +29,27 @@ rejected by this integration; Telegram's download limits also apply.
 
 ### AWS webhook delivery
 
-The webhook submits each supported message to `SendToKindleBot-worker` using an
-asynchronous Lambda invocation. Its HTTP response tells Telegram to show
-`Request Accepted.` in the chat. The worker sends one final result per message,
-including a delivery count for messages containing several links. If the
-submission fails, the webhook acknowledges the update with a Telegram error
-message. The deployment workflow registers the webhook.
+API Gateway submits Telegram messages directly to `SendToKindleBot` using an
+asynchronous Lambda invocation. It acknowledges Telegram as soon as AWS accepts
+the submission. When the bot starts handling a text, photo, or document, it
+replies **Request accepted. Processing started.** in the original chat.
 
-The worker has 60 seconds per message, including all its links and delivery.
-Lambda is configured for zero retries after a worker error or timeout. Jobs
-waiting for capacity expire after 60 seconds in the queue. On failure, Lambda
-sends the original update and the failure reason back to the webhook function,
-which replies in the original chat. If delivery was already in progress, check
-Kindle or Dropbox before resending. A notification requires Telegram to be reachable.
+The bot sends a second reply only after successful delivery to Dropbox or the
+Kindle email address. For a batch of links it confirms once, after all articles
+have been sent. A missing confirmation means delivery is unconfirmed. Check the
+destination before resending, especially for a partially delivered batch.
 
-Warm webhook instances remember the last 1,000 submitted update IDs. AWS can
-occasionally deliver an asynchronous event twice, and a fresh webhook instance
-can accept a repeated Telegram request. There is no persistent update-ID store.
+The function has 60 seconds per message, zero configured retries for execution
+errors, and a 60-second asynchronous queue age limit. Telegram can retry a
+failed webhook submission. Warm instances remember recent update IDs, and
+duplicates are still possible across instances.
+
+The deployment keeps the existing webhook URL and adds an explicit asynchronous
+POST route to its REST API. On the first deployment it switches the stage,
+allows in-flight webhook requests and worker jobs to drain for 150 seconds,
+then removes the worker and its IAM resources. The CI identity needs permission
+to manage that route, its deployments and stage, and to delete the old worker
+and its invocation policies.
 
 Run checks with `python -m pytest` after installing `requirements.txt` and
 `requirements-dev.txt`. The current tests check imports and the Lambda handler;
