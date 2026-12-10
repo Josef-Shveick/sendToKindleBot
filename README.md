@@ -28,6 +28,26 @@ The token needs `files.content.write`. Duplicate filenames are automatically
 renamed instead of overwriting existing files. Files larger than 150 MB are
 rejected by this integration; Telegram's download limits also apply.
 
+### AWS webhook delivery
+
+The webhook submits each supported message to `SendToKindleBot-worker` using an
+asynchronous Lambda invocation. Its HTTP response tells Telegram to show
+`Request Accepted.` in the chat. The worker sends one final result per message,
+including a delivery count for messages containing several links. If the
+submission fails, the webhook acknowledges the update with a Telegram error
+message. The deployment workflow registers the webhook.
+
+The worker has 60 seconds per message, including all its links and delivery.
+Lambda is configured for zero retries after a worker error or timeout. Jobs
+waiting for capacity expire after 60 seconds in the queue. On failure, Lambda
+sends the original update and the failure reason back to the webhook function,
+which replies in the original chat. If delivery was already in progress, check
+Kindle or Dropbox before resending. A notification requires Telegram to be reachable.
+
+Warm webhook instances remember the last 1,000 submitted update IDs. AWS can
+occasionally deliver an asynchronous event twice, and a fresh webhook instance
+can accept a repeated Telegram request. There is no persistent update-ID store.
+
 Run checks with `python -m pytest` after installing `requirements.txt` and
 `requirements-dev.txt`. The current tests check imports and the Lambda handler;
 they do not verify Dropbox delivery or send files.
