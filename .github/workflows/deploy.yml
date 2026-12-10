@@ -74,3 +74,10 @@ jobs:
 
       - name: Wait for Lambda update
         run: aws lambda wait function-updated --function-name SendToKindleBot
+
+      - name: Register Telegram webhook
+        run: |
+          error=$(aws lambda invoke --function-name SendToKindleBot \
+            --cli-binary-format raw-in-base64-out --payload '{"action":"configure_webhook"}' \
+            --query FunctionError --output text /tmp/webhook-result.json)
+          test "$error" = "None"

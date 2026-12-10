@@ -1,25 +1,71 @@
 from helpers.logger import logger
 import telebot
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from mangum import Mangum
 from io import BytesIO
 import requests
 import os
 import re
+import json
+from collections import deque
+from functools import cache
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
 
 from send_to_kindle import TELEBOT_KEY
 from delivery import delivery_destination, send_file
-from html_parser import HTMLParser
 
 # --- BOT & FASTAPI INIT ---
 bot = telebot.TeleBot(TELEBOT_KEY, threaded=False)
 app = FastAPI()
-handler = Mangum(app)
+http_handler = Mangum(app, lifespan="off")
 
 # --- GLOBAL FLAGS ---
 POOLING = os.environ.get("POOLING", "false").lower() == "true"
-_webhook_checked = False
-_processed_update_ids = set()   # prevent duplicate processing
+_accepted_updates = deque(maxlen=1000)
+
+
+@cache
+def lambda_client():
+    return boto3.client("lambda", config=Config(
+        connect_timeout=2, read_timeout=3, retries={"total_max_attempts": 1},
+    ))
+
+
+def process_update(event, context):
+    logger.info("Processing update %s", event["update_id"])
+    bot.process_new_updates([telebot.types.Update.de_json(event)])
+
+
+def handler(event, context):
+    if event == {"action": "configure_webhook"}:
+        return set_webhook()
+    if "requestPayload" in event and "condition" in event.get("requestContext", {}):
+        # Lambda invokes this destination after the worker has already stopped.
+        update = event["requestPayload"]
+        condition = event["requestContext"]["condition"]
+        logger.warning("Worker dropped update %s (%s)", update["update_id"], condition)
+        message = update.get("message")
+        if message:
+            error = event.get("responsePayload")
+            error = error if isinstance(error, dict) else {}
+            timed_out = (error.get("errorType") == "Sandbox.Timedout"
+                         or "task timed out" in str(error.get("errorMessage", "")).lower())
+            if condition == "EventAgeExceeded":
+                reason = "The job expired before it could finish."
+            elif timed_out:
+                reason = "Processing exceeded the 60-second limit."
+            else:
+                reason = "Processing failed."
+            bot.send_message(
+                message["chat"]["id"],
+                f"{reason} Job dropped. Check your destination before resending.",
+                reply_to_message_id=message["message_id"], allow_sending_without_reply=True,
+            )
+        return
+    return http_handler(event, context)
 
 
 # --- BOT HANDLERS (always registered) ---
@@ -92,33 +138,25 @@ def process_message(message):
     links = extract_links(message_text, entities)
 
     if links:
-        logger.info(f"Links found: {links}")
-        for link in links:
-            bot.send_message(message.chat.id,
-                             "Some links found. Generating HTML")
+        from html_parser import HTMLParser
 
+        logger.info(f"Links found: {links}")
+        destination = delivery_destination(username)
+        sent = 0
+        for link in links:
             try:
                 article = HTMLParser(link)
                 article.generate_kindle_html()
-                destination = delivery_destination(username)
-                file_sent = send_file(
-                    article.kindle_html,
-                    article.filename,
-                    username
-                )
+                if send_file(article.kindle_html, article.filename, username):
+                    sent += 1
+            except Exception:
+                logger.exception("Error processing link %s", link)
 
-                if file_sent:
-                    bot.send_message(message.chat.id,
-                                     f"HTML sent to {destination} successfully.")
-                else:
-                    bot.send_message(message.chat.id,
-                                     f"Failed to send HTML to {destination}.")
-
-            except Exception as e:
-                logger.error(f"Error processing link {link}: {e}",
-                             exc_info=True)
-                bot.send_message(message.chat.id,
-                                 "Error processing the link.")
+        if len(links) == 1:
+            result = f"Article sent to {destination}." if sent else f"Failed to send the article to {destination}."
+        else:
+            result = f"Sent {sent} of {len(links)} articles to {destination}."
+        bot.reply_to(message, result, allow_sending_without_reply=True)
         return
 
     # ------------------------------------
@@ -153,77 +191,59 @@ def extract_links(message_text, entities) -> list[str]:
 # --- WEBHOOK SETUP (for AWS Lambda) ---
 if not POOLING:
 
-    WEBHOOK_URL = os.environ.get("WEBHOOK_URL")
-
     def set_webhook():
-        global _webhook_checked
-        if _webhook_checked:
-            return
-
+        webhook_url = os.environ["WEBHOOK_URL"]
         get_info_url = f"https://api.telegram.org/bot{TELEBOT_KEY}/getWebhookInfo"
         set_url = f"https://api.telegram.org/bot{TELEBOT_KEY}/setWebhook"
-
         try:
             info = requests.get(get_info_url, timeout=10)
             info.raise_for_status()
             data = info.json()
-
-            if data.get("ok") and data["result"].get("url") == WEBHOOK_URL:
-                logger.info(f"Webhook already set to {WEBHOOK_URL}")
-                _webhook_checked = True
+            if data.get("ok") and data["result"].get("url") == webhook_url:
                 return
-
-            resp = requests.post(set_url,
-                                 data={"url": WEBHOOK_URL},
-                                 timeout=10)
+            resp = requests.post(set_url, data={"url": webhook_url}, timeout=10)
             resp.raise_for_status()
-
-            if resp.json().get("ok"):
-                logger.info(f"Webhook set successfully to {WEBHOOK_URL}")
-            else:
-                logger.info(f"Failed to set webhook: {resp.text}")
-
-        except Exception as e:
-            logger.error(f"Error while setting webhook: {e}",
-                         exc_info=True)
-
-        _webhook_checked = True
-
-
-    @app.on_event("startup")
-    def on_startup():
-        set_webhook()
+            if not resp.json().get("ok"):
+                raise RuntimeError("Telegram declined webhook registration")
+        except requests.RequestException:
+            raise RuntimeError("Unable to configure Telegram webhook") from None
 
 
     @app.post("/SendToKindleBot")
     async def telegram_webhook(request: Request):
-
         try:
             json_data = await request.json()
-            logger.info("Received new request")
-            logger.info(json_data)
+        except ValueError as exc:
+            raise HTTPException(400, "Invalid JSON") from exc
+        if not isinstance(json_data, dict) or type(json_data.get("update_id")) is not int:
+            raise HTTPException(400, "Expected a Telegram update ID")
 
-            update = telebot.types.Update.de_json(json_data)
-
-            # duplicate protection
-            if update.update_id in _processed_update_ids:
-                logger.info(f"Ignoring duplicate update {update.update_id}")
-                return {"ok": True}
-
-            _processed_update_ids.add(update.update_id)
-            if len(_processed_update_ids) > 1000:
-                _processed_update_ids.pop()
-
-            logger.info(f"Processing request {update.update_id}")
-
-            bot.process_new_updates([update])
-
+        message = json_data.get("message") or {}
+        if not any(field in message for field in ("text", "photo", "document")):
             return {"ok": True}
-
-        except Exception as e:
-            logger.error(f"Error processing request: {e}",
-                         exc_info=True)
-            return {"error": str(e)}
+        update_id = json_data["update_id"]
+        if update_id in _accepted_updates:
+            return {"ok": True}
+        # A lost Invoke response can still mean AWS accepted the job.
+        _accepted_updates.append(update_id)
+        try:
+            lambda_client().invoke(
+                FunctionName=os.environ["WORKER_FUNCTION_NAME"],
+                InvocationType="Event",
+                Payload=json.dumps(json_data, ensure_ascii=False).encode("utf-8"),
+            )
+        except (BotoCoreError, ClientError):
+            logger.exception("Could not confirm dispatch of update %s", update_id)
+            # A 2xx webhook response can itself carry a Telegram sendMessage.
+            # This ends redelivery even when the worker cannot be reached.
+            text = "Could not confirm the job started. Check your destination before resending."
+        else:
+            logger.info("Dispatched update %s", update_id)
+            text = "Request Accepted."
+        return {
+            "method": "sendMessage", "chat_id": message["chat"]["id"], "text": text,
+            "reply_parameters": {"message_id": message["message_id"], "allow_sending_without_reply": True},
+        }
 
 
 # --- LOCAL POLLING (for dev) ---
