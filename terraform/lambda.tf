@@ -39,20 +39,27 @@ resource "aws_lambda_function" "kindlebot" {
   package_type  = "Image"
   image_uri     = local.image_uri
   memory_size   = 512
-  timeout       = 30
+  timeout       = 60
   architectures = ["x86_64"]
 
   environment {
-    variables = merge(local.secrets, {
-      WORKER_FUNCTION_NAME = aws_lambda_function.worker.function_name
-    })
+    variables = sensitive(local.secrets)
   }
-
-  depends_on = [aws_iam_role_policy.dispatch]
 
   lifecycle {
     ignore_changes = [
       reserved_concurrent_executions,
     ]
   }
+}
+
+moved {
+  from = aws_lambda_function_event_invoke_config.failure_notification
+  to   = aws_lambda_function_event_invoke_config.telegram
+}
+
+resource "aws_lambda_function_event_invoke_config" "telegram" {
+  function_name                = aws_lambda_function.kindlebot.function_name
+  maximum_retry_attempts       = 0
+  maximum_event_age_in_seconds = 60
 }

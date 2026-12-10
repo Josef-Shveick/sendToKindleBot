@@ -69,6 +69,20 @@ jobs:
         working-directory: terraform
         run: terraform init
 
+      - name: Switch the webhook before retiring the old worker
+        working-directory: terraform
+        env:
+          TF_VAR_image_digest: ${{ steps.build.outputs.digest }}
+        run: |
+          resources=$(terraform state list)
+          if grep -Fxq 'aws_lambda_function.worker' <<< "$resources"; then
+            terraform apply -auto-approve -target=aws_api_gateway_stage.webhook \
+              -target=aws_lambda_function_event_invoke_config.failure_notification \
+              -target=aws_lambda_function_event_invoke_config.telegram
+            # Allow the old 30s webhook, 60s queue window and 60s worker to drain.
+            sleep 150
+          fi
+
       - name: Terraform apply
         working-directory: terraform
         run: terraform apply -auto-approve -var="image_digest=${{ steps.build.outputs.digest }}"
