@@ -16,6 +16,23 @@ resource "aws_lambda_permission" "telegram_webhook" {
   source_arn     = "arn:aws:execute-api:${local.webhook_gateway.region}:${data.aws_caller_identity.current.account_id}:${local.webhook_gateway.api_id}/${local.webhook_gateway.stage}/POST/SendToKindleBot"
 }
 
+# The deployed REST resource uses ANY. Keep the grant scoped to its exact
+# account, API, stage and path while allowing the gateway's method to match.
+resource "aws_lambda_permission" "telegram_webhook_gateway_method" {
+  statement_id   = "AllowTelegramWebhookGatewayMethod"
+  action         = "lambda:InvokeFunction"
+  function_name  = aws_lambda_function.kindlebot.function_name
+  principal      = "apigateway.amazonaws.com"
+  source_account = data.aws_caller_identity.current.account_id
+  source_arn     = "arn:aws:execute-api:${local.webhook_gateway.region}:${data.aws_caller_identity.current.account_id}:${local.webhook_gateway.api_id}/${local.webhook_gateway.stage}/*/SendToKindleBot"
+}
+
+# Adopt the live recovery grant on the next deployment.
+import {
+  to = aws_lambda_permission.telegram_webhook_gateway_method
+  id = "SendToKindleBot/AllowTelegramWebhookGatewayMethod"
+}
+
 resource "aws_lambda_function" "kindlebot" {
   function_name = "SendToKindleBot"
   role          = aws_iam_role.lambda_exec.arn
