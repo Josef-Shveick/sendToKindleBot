@@ -45,8 +45,6 @@ def process_message(message):
     destination = delivery_destination(username)
     if destination == "Kindle":
         destination = "your Kindle email address"
-    confirmation = f"Sent to {destination}."
-
     if message.content_type == "document":
         document = message.document
         filename = document.file_name if document else None
@@ -61,6 +59,7 @@ def process_message(message):
             return
         if not send_file(BytesIO(content), filename, username):
             return
+        filenames = [filename]
     else:
         links = extract_links(message.text or message.caption or "", message.entities or message.caption_entities)
         if not links:
@@ -68,22 +67,23 @@ def process_message(message):
 
         from html_parser import HTMLParser
 
-        sent = 0
+        filenames = []
         for link in links:
             try:
                 article = HTMLParser(link)
                 article.generate_kindle_html()
                 if send_file(article.kindle_html, article.filename, username):
-                    sent += 1
+                    filenames.append(article.filename)
             except Exception:
                 logger.exception("Could not process article")
-        if sent != len(links):
-            logger.warning("Delivered %d of %d articles", sent, len(links))
+        if len(filenames) != len(links):
+            logger.warning("Delivered %d of %d articles", len(filenames), len(links))
             return
-        if sent > 1:
-            confirmation = f"Sent {sent} articles to {destination} as HTML."
 
-    bot.reply_to(message, confirmation, allow_sending_without_reply=True)
+    names = ", ".join(f"“{name}”" for name in filenames[:3])
+    if len(filenames) > 3:
+        names += f" and {len(filenames) - 3} more"
+    bot.reply_to(message, f"Sent {names} to {destination}.", allow_sending_without_reply=True)
 
 
 def extract_links(message_text, entities) -> list[str]:
