@@ -48,10 +48,11 @@ jobs:
         id: build
         run: |
           IMAGE=${{ steps.ecr.outputs.registry }}/kindlebot
-          docker build -f docker/Dockerfile_aws -t $IMAGE:${{ github.sha }} -t $IMAGE:latest .
-          docker push $IMAGE:${{ github.sha }}
-          docker push $IMAGE:latest
-          DIGEST=$(docker inspect --format='{{index .RepoDigests 0}}' $IMAGE:${{ github.sha }} | cut -d'@' -f2)
+          # Lambda needs a single image manifest for the function's architecture.
+          docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+            --file docker/Dockerfile_aws --tag "$IMAGE:$GITHUB_SHA" --tag "$IMAGE:latest" \
+            --push --metadata-file "$RUNNER_TEMP/kindlebot-image.json" .
+          DIGEST=$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$RUNNER_TEMP/kindlebot-image.json")
           echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
           echo "Pushed digest: $DIGEST"
 
