@@ -1,6 +1,19 @@
 locals {
   secrets   = jsondecode(file("${path.module}/../secrets.json")).Variables
   image_uri = "${aws_ecr_repository.kindlebot.repository_url}@${var.image_digest}"
+  webhook_gateway = regex(
+    "^https://(?P<api_id>[a-z0-9]+)\\.execute-api\\.(?P<region>[a-z0-9-]+)\\.amazonaws\\.com/(?P<stage>[a-zA-Z0-9_-]+)/SendToKindleBot/?$",
+    local.secrets.WEBHOOK_URL
+  )
+}
+
+resource "aws_lambda_permission" "telegram_webhook" {
+  statement_id   = "AllowTelegramWebhookFromApiGateway"
+  action         = "lambda:InvokeFunction"
+  function_name  = aws_lambda_function.kindlebot.function_name
+  principal      = "apigateway.amazonaws.com"
+  source_account = data.aws_caller_identity.current.account_id
+  source_arn     = "arn:aws:execute-api:${local.webhook_gateway.region}:${data.aws_caller_identity.current.account_id}:${local.webhook_gateway.api_id}/${local.webhook_gateway.stage}/POST/SendToKindleBot"
 }
 
 resource "aws_lambda_function" "kindlebot" {
